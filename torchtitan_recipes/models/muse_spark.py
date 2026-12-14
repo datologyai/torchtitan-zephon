@@ -36,7 +36,12 @@ from torchtitan.components.optim import (
     OptimizersContainer,
 )
 from torchtitan.components.tokenizer import HuggingFaceTokenizer
-from torchtitan.config import OverrideConfig, PrecisionConfig, TrainingConfig
+from torchtitan.config import (
+    CallableFunction,
+    OverrideConfig,
+    PrecisionConfig,
+    TrainingConfig,
+)
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.config.transform import (
     apply_transforms,
@@ -60,6 +65,8 @@ from torchtitan.models.common.attention import (
 from torchtitan.models.common.attention.cp_attention import (
     AllGatherKVFlexInnerAttention,
     AllGatherKVSlidingWindowFlexInnerAttention,
+    AllGatherKVSlidingWindowVarlenInnerAttention,
+    AllGatherKVVarlenInnerAttention,
     UlyssesFlexInnerAttention,
     UlyssesSlidingWindowFlexInnerAttention,
     UlyssesSlidingWindowVarlenInnerAttention,
@@ -73,7 +80,7 @@ from torchtitan.models.common.moe import (
 )
 
 from torchtitan.models.muse_spark import build_model_config, MUSE_SPARK_SPECIAL_TOKENS
-from torchtitan.models.muse_spark.model import MuseSparkModel
+from torchtitan.models.muse_spark.model import MuseSparkModel, MuseSparkMultimodalModel
 from torchtitan.models.muse_spark.renderer import MuseSparkRendererConfig
 from torchtitan.models.muse_spark.tokenizer import MuseSparkTokenizer
 from torchtitan.observability.metrics import MetricsProcessor
@@ -111,6 +118,10 @@ def _muse_spark_kv_all_gather_context_parallel_transform() -> ContextParallelTra
             FlexInnerAttention: AllGatherKVFlexInnerAttention,
             SlidingWindowFlexInnerAttention: (
                 AllGatherKVSlidingWindowFlexInnerAttention
+            ),
+            VarlenInnerAttention: AllGatherKVVarlenInnerAttention,
+            SlidingWindowVarlenInnerAttention: (
+                AllGatherKVSlidingWindowVarlenInnerAttention
             ),
         },
     )
@@ -185,7 +196,7 @@ def _use_forced_balanced_routing(model_config: MuseSparkModel.Config) -> None:
         setattr(parent, attr, replacement)
 
 
-def _use_flex_flash_attention(model_config: MuseSparkModel.Config) -> None:
+def use_flex_flash_attention(model_config: MuseSparkModel.Config) -> None:
     """Select FA4 and layer-appropriate block-mask geometry under CP."""
     for layer in model_config.layers:
         attention = layer.attention
@@ -209,8 +220,8 @@ def _use_flex_flash_attention(model_config: MuseSparkModel.Config) -> None:
 
 
 # TODO: Add production Muse Spark Open video and audio datasets.
-def _muse_spark_mm_dataloader(
-    model_config: MuseSparkModel.Config,
+def muse_spark_mm_dataloader(
+    model_config: MuseSparkMultimodalModel.Config,
     dataset: SingleDatasetConfig,
 ) -> GrainDataLoader.Config:
     """Multimodal dataloader for ``dataset``. The trainer config also needs
@@ -225,7 +236,6 @@ def _muse_spark_mm_dataloader(
         dataset=dataset,
         collator=MultiModalCollator.Config(
             max_images_per_microbatch=8,
-            build_mrope_positions=False,
             waveform_pad_multiple=(
                 None if audio_encoder is None else audio_encoder.patch_size
             ),
@@ -236,13 +246,15 @@ def _muse_spark_mm_dataloader(
     )
 
 
-def _muse_spark_816b_a42b(
+def muse_spark_816b_a42b(
     seq_len: int | None = None,
     *,
     parallelism: ParallelismConfig | None = None,
     attn_backend: str = "flex",
 ) -> Trainer.Config:
     """Configure full-parameter text continuation from the Muse Spark Open checkpoint.
+
+    Base config for derived recipes; it is not verified as a recipe on its own.
 
     Stage ``meta-models/Muse-Spark-Open-816B-A42B`` locally at ``hf_assets_path``.
     To load weights from a separate directory, set
@@ -263,7 +275,6 @@ def _muse_spark_816b_a42b(
         "816B-A42B",
         parallelism=parallelism,
         seq_len=seq_len,
-        moe_comm_backend="standard",
         attn_backend=attn_backend,
     )
     if parallelism.context_parallel_degree > 1:
@@ -350,11 +361,13 @@ def _muse_spark_816b_dist_moe_bf16_spmd(
     expert_parallel_degree: int,
     fake_backend: bool,
     remat_save_regions: Sequence[str] = _MUSE_SPARK_DIST_MOE_SAVE_REGIONS,
+    attn_backend: Literal["flex", "varlen"] = "flex",
+    max_num_documents: int | None = None,
 ) -> Trainer.Config:
     """Build a long-context BF16 Dist-MoE SPMD recipe.
 
     The caller owns workload geometry and the activation-rematerialization
-    policy. This helper owns the common Muse Spark Open BF16 Dist-MoE, Flex-Flash,
+    policy. This helper owns the common Muse Spark Open BF16 Dist-MoE, attention,
     FSDP, and production-versus-FakePG integration.
 
     Args:
@@ -370,6 +383,10 @@ def _muse_spark_816b_dist_moe_bf16_spmd(
             local geometry and memory validation.
         remat_save_regions: Named remat regions retained by activation remat.
             All other registered regions are recomputed.
+        attn_backend: ``"flex"`` for Flex-Flash attention or ``"varlen"`` for
+            FA4 varlen attention.
+        max_num_documents: Upper bound on documents per local microbatch.
+            Varlen attention needs it for CUDA graphs.
     """
     degrees = {
         "data_parallel_shard_degree": data_parallel_shard_degree,
@@ -399,8 +416,12 @@ def _muse_spark_816b_dist_moe_bf16_spmd(
     # MXFP8 long-context recipe would quantize only a minority of the critical
     # path while exposing TP communication. Keep MXFP8 coverage in the debug
     # recipe until those two execution paths exist.
+    base = muse_spark_816b_a42b(seq_len=seq_len, attn_backend=attn_backend)
+    # Set before _with_dist_moe enables CUDA graphs, which Trainer.Config
+    # validation checks against varlen attention.
+    base.dataloader = replace(base.dataloader, max_num_documents=max_num_documents)
     config = _with_dist_moe(
-        _muse_spark_816b_a42b(seq_len=seq_len),
+        base,
         expert_precision="bf16",
         activation_slot_capacity_factor=1.0,
         scratch_capacity_factor=32.0,
@@ -433,16 +454,17 @@ def _muse_spark_816b_dist_moe_bf16_spmd(
     p.context_parallel_load_balancer = None
     p.expert_parallel_degree = expert_parallel_degree
     p.enable_sequence_parallel = tensor_parallel_degree > 1
-    p.fsdp_defer_gradient_reduction = False
+    p.storage_sharding.defer_gradient_reduction = False
     p.pipeline_parallel_degree = 1
     p.pipeline_parallel_module_fqns_per_model_part = None
     p.num_pp_microbatches = 1
-    p.fsdp_reshard_after_forward = "always"
+    p.storage_sharding.reshard_after_forward = "always"
 
     if fake_backend:
         config.hf_assets_path = "./tests/assets/tokenizer"
         config.tokenizer = HuggingFaceTokenizer.Config()
-        config.dataloader = GrainDataLoader.Config(
+        config.dataloader = replace(
+            config.dataloader,
             dataset=ConcatThenSplitPackingConfig(dataset=DATASETS["c4_test"]),
             shuffle=False,
         )
@@ -461,10 +483,11 @@ def _muse_spark_816b_dist_moe_bf16_spmd(
             [_muse_spark_kv_all_gather_context_parallel_transform()],
         )
     # KV all-gather keeps queries sequence-sharded while making the complete KV
-    # sequence available to Flex-Flash. This preserves Muse global/sliding
-    # attention semantics without a query all-to-all; the global and sliding
-    # layers use independently tuned block-mask geometry.
-    _use_flex_flash_attention(cast(MuseSparkModel.Config, config.model))
+    # sequence available to attention. This preserves Muse global/sliding
+    # attention semantics without a query all-to-all. With Flex-Flash, the
+    # global and sliding layers use independently tuned block-mask geometry.
+    if attn_backend == "flex":
+        use_flex_flash_attention(cast(MuseSparkModel.Config, config.model))
     if not fake_backend and tensor_parallel_degree > 1:
         config = apply_transforms(
             config,
@@ -479,6 +502,50 @@ def _muse_spark_816b_dist_moe_bf16_spmd(
     # then FakePG validates geometry and memory with synchronous TP; only
     # production recipes enable communication overlap.
     return config
+
+
+def _muse_spark_816b_dist_moe_bf16_spmd_64(*, fake_backend: bool) -> Trainer.Config:
+    """Configure 32K BF16 Dist-MoE SPMD on 64 GPUs: DP8, CP8, EP64.
+
+    It uses FA4 varlen attention with K/V all-gather CP and keeps the Adam
+    moments in pinned host memory.
+    """
+    config = _muse_spark_816b_dist_moe_bf16_spmd(
+        seq_len=32 * 1024,
+        global_batch_size=64,
+        data_parallel_shard_degree=8,
+        tensor_parallel_degree=1,
+        context_parallel_degree=8,
+        expert_parallel_degree=64,
+        fake_backend=fake_backend,
+        attn_backend="varlen",
+        # One slot per 256 tokens. A row that reaches the cap ends early and is
+        # padded. On C4 with the Muse Spark tokenizer, 64 slots pad 10.7% of the
+        # tokens and 128 slots pad none.
+        max_num_documents=128,
+        # Saving all attention regions fits on 64 GPUs and is about 2% faster
+        # than the default save regions.
+        remat_save_regions=[*_MUSE_SPARK_DIST_MOE_SAVE_REGIONS, "attention.*"],
+    )
+    # Without PP, "default" keeps only the last [norm, lm_head] unit unsharded
+    # after forward, so the loss does not all-gather the lm_head weight again.
+    config.parallelism.storage_sharding.reshard_after_forward = "default"
+    # replace() runs the AdamW config checks for CPU-offloaded moments.
+    config.optim.optimizer.optimizers = [
+        replace(cast(AdamW.Config, optimizer), moment_cpu_offload_fraction=1.0)
+        for optimizer in config.optim.optimizer.optimizers
+    ]
+    return config
+
+
+def muse_spark_816b_a42b_dist_moe_bf16_spmd_64() -> Trainer.Config:
+    """Configure 32K BF16 Dist-MoE SPMD with varlen attention on 64 GPUs."""
+    return _muse_spark_816b_dist_moe_bf16_spmd_64(fake_backend=False)
+
+
+def muse_spark_816b_a42b_dist_moe_bf16_spmd_64_fake() -> Trainer.Config:
+    """Validate the logical-64 BF16 SPMD recipe with FakePG."""
+    return _muse_spark_816b_dist_moe_bf16_spmd_64(fake_backend=True)
 
 
 def muse_spark_816b_a42b_dist_moe_bf16_spmd_256() -> Trainer.Config:
@@ -637,12 +704,53 @@ def _ultradata_lora_sft_optim(*, warmup_steps: int) -> Optim.Config:
     )
 
 
+# The router gate is not a target.
+MUSE_SPARK_LORA_DECODER_TARGETS = ["wqkv", "wo", "output_gate", "w13", "w2"]
+
+
 def _ultradata_lora_sft_transform() -> LoRATransform:
     return LoRATransform(
         rank=8,
         alpha=16.0,
-        target_modules=["wqkv", "wo", "output_gate", "w13", "w2"],
+        target_modules=list(MUSE_SPARK_LORA_DECODER_TARGETS),
     )
+
+
+def apply_gb300_lora_dist_moe(
+    config: Trainer.Config, lora: LoRATransform
+) -> Trainer.Config:
+    """Apply the GB300 BF16 Dist-MoE settings and ``lora`` for LoRA SFT.
+
+    Sets local compile of the loss only, remat that saves the Dist-MoE save
+    regions, the Dist-MoE runtime budgets and 1800 s comm timeouts, drops the
+    fused SwiGLU override import, applies the Dist-MoE and LoRA transforms, then
+    sets the checkpointer's ``model_param_checkpoint_type_map`` from ``lora`` so
+    step checkpoints leave out the frozen base.
+    """
+    from torchtitan.config.transform.dist_moe import DistMoeTransform
+    from torchtitan.models.common.dist_moe.runtime import DistMoeRuntime
+
+    config.model.local_compile.regions = ["loss"]
+    config.activation_remat = ActivationRematConfig(
+        save_regions=list(_MUSE_SPARK_DIST_MOE_SAVE_REGIONS),
+    )
+    config.dist_moe_runtime = DistMoeRuntime.Config(
+        activation_slot_capacity_factor=0.25,
+        scratch_capacity_factor=16.0,
+        vmm_capacity_factor=None,
+    )
+    config.comm.init_timeout_seconds = 1800
+    config.comm.train_timeout_seconds = 1800
+    config.override.imports = []
+    config = apply_transforms(
+        config,
+        [DistMoeTransform(expert_precision="bf16", inplace_wgrad_accum=False), lora],
+    )
+    if config.checkpointer is not None:
+        config.checkpointer.model_param_checkpoint_type_map = CallableFunction.Config(
+            fn=lora.param_checkpoint_type
+        )
+    return config
 
 
 def muse_spark_816b_a42b_ultradata_lora_sft_cp16_128k() -> Trainer.Config:
@@ -660,9 +768,10 @@ def muse_spark_816b_a42b_ultradata_lora_sft_cp16_128k() -> Trainer.Config:
     or override the pattern with ``MUSE_SPARK_ULTRADATA_JSONL_PATTERN``.
 
     Native torch_checkpointing checkpoints retain LoRA adapters and training state;
-    HF exports omit the adapters. The default checkpoint folder is
-    ``muse_spark_ultradata_lora_cp16_128k`` under ``--output-dir`` (default:
-    ``outputs``). ``MUSE_SPARK_CHECKPOINT_FOLDER`` overrides it and accepts
+    HF export (``last_save_in_hf``) raises for LoRA models. Checkpoints leave
+    out the frozen base, so a resume also loads the HF base. The default
+    checkpoint folder is ``muse_spark_ultradata_lora_cp16_128k`` under
+    ``--output-dir`` (default: ``outputs``). ``MUSE_SPARK_CHECKPOINT_FOLDER`` overrides it and accepts
     an absolute path. Existing native checkpoints take precedence over
     initial HF loading, so use a fresh folder to start from released weights.
     Native DCP checkpoints cannot be resumed here; use a separate folder.
@@ -673,12 +782,9 @@ def muse_spark_816b_a42b_ultradata_lora_sft_cp16_128k() -> Trainer.Config:
     Use the environment overrides above for paths; edit or derive this recipe
     for other configuration changes.
     """
-    from torchtitan.config.transform.dist_moe import DistMoeTransform
-    from torchtitan.models.common.dist_moe.runtime import DistMoeRuntime
-
     seq_len = 131_072
 
-    config = _muse_spark_816b_a42b(
+    config = muse_spark_816b_a42b(
         seq_len=seq_len,
         parallelism=ParallelismConfig(
             data_parallel_shard_degree=1,
@@ -711,19 +817,7 @@ def muse_spark_816b_a42b_ultradata_lora_sft_cp16_128k() -> Trainer.Config:
     config.precision = PrecisionConfig(
         dtype="bfloat16", param_dtype="bfloat16", reduce_dtype="float32"
     )
-    config.comm.init_timeout_seconds = 1800
-    config.comm.train_timeout_seconds = 1800
-    config.model.local_compile.regions = ["loss"]
     config.debug.seed = 42
-    config.activation_remat = ActivationRematConfig(
-        save_regions=list(_MUSE_SPARK_DIST_MOE_SAVE_REGIONS),
-    )
-    config.dist_moe_runtime = DistMoeRuntime.Config(
-        activation_slot_capacity_factor=0.25,
-        scratch_capacity_factor=16.0,
-        vmm_capacity_factor=None,
-    )
-    config.override.imports = []
     config.checkpointer = cast(
         CheckpointManager.Config,
         TorchCheckpointingManager.Config(
@@ -742,13 +836,7 @@ def muse_spark_816b_a42b_ultradata_lora_sft_cp16_128k() -> Trainer.Config:
             export_dtype="bfloat16",
         ),
     )
-    config = apply_transforms(
-        config,
-        [
-            DistMoeTransform(expert_precision="bf16", inplace_wgrad_accum=False),
-            _ultradata_lora_sft_transform(),
-        ],
-    )
+    config = apply_gb300_lora_dist_moe(config, _ultradata_lora_sft_transform())
     # VarlenInnerAttention defaults to cuDNN first; on the 128k global layers it is ~13% slower than FA4.
     for _, inner_attention, _, _ in config.model.traverse(VarlenInnerAttention.Config):
         inner_attention.sdpa_backends = ["FLASH_ATTENTION"]

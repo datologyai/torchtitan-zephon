@@ -52,8 +52,9 @@ from torchtitan.rl.generator.types import (
     EngineRequest,
     FinishedRequest,
     RequestMetricsInputs,
-    SamplingConfig,
+    RequestSampling,
 )
+from torchtitan.rl.rollout.types import Prompt
 from torchtitan.rl.routing.intra_generator import IntraGeneratorRouter
 from torchtitan.rl.routing.strategies import (
     LeastLoadedRoutingStrategy,
@@ -134,8 +135,8 @@ def _request(
 ) -> EngineRequest:
     return EngineRequest(
         request_id=request_id,
-        prompt_token_ids=prompt_token_ids or [1, 2],
-        sampling=SamplingConfig(stop_token_ids=[]),
+        prompt=Prompt(token_ids=prompt_token_ids or [1, 2]),
+        sampling=RequestSampling(stop_token_ids=[], num_topk_logprobs=0, seed=None),
         group_id=group_id,
         routing_session_id=routing_session_id or request_id,
         arrival_time=0.0,
@@ -175,6 +176,7 @@ def _decide(
     pending_engine_requests: list[EngineRequest],
     *messages: EngineLoopMessage | EngineRequest,
     pending_load_messages: list[ModelStateDictLoadMessage] | None = None,
+    has_unfinished_requests: bool = False,
 ) -> LoopDecision:
     """Puts `messages` on the queue, then runs one decision."""
 
@@ -184,6 +186,7 @@ def _decide(
             engine_loop._decide_next_action(
                 pending_engine_requests,
                 [] if pending_load_messages is None else pending_load_messages,
+                has_unfinished_requests=has_unfinished_requests,
             ),
             _TIMEOUT_S,
         )
@@ -445,11 +448,21 @@ def test_step_drains_the_queue(runner) -> None:
     assert engine_loop._request_dispatcher._rank0_dp_router is None
 
 
-def test_step_with_empty_queue_when_only_in_flight_work_remains(runner) -> None:
-    # No message, but an outstanding generation means a request is still in flight
-    # (possibly in a peer DP rank), so rank 0 must keep issuing STEP.
-    engine_loop = _bare_loop(event_loop=runner.get_loop(), inflight=True)
-    decision = _decide(runner, engine_loop, [])
+@pytest.mark.parametrize("has_unfinished_requests", [False, True])
+def test_step_with_empty_queue_when_only_in_flight_work_remains(
+    runner, has_unfinished_requests
+) -> None:
+    # Either an outstanding response or the preceding all-rank work check keeps
+    # rank 0 awake. This rank-0-only path must not query the collective again.
+    engine_loop = _bare_loop(
+        event_loop=runner.get_loop(), inflight=not has_unfinished_requests
+    )
+    engine_loop._engine.has_unfinished_requests = lambda: pytest.fail(
+        "rank 0 must use the previous all-rank result"
+    )
+    decision = _decide(
+        runner, engine_loop, [], has_unfinished_requests=has_unfinished_requests
+    )
     assert decision.action is LoopAction.STEP and decision.requests_per_dp_rank == [[]]
 
 
@@ -458,7 +471,9 @@ def test_idle_decision_waits_for_the_next_message(runner) -> None:
     request = _request()
 
     async def run() -> LoopDecision:
-        decision = asyncio.create_task(engine_loop._decide_next_action([], []))
+        decision = asyncio.create_task(
+            engine_loop._decide_next_action([], [], has_unfinished_requests=False)
+        )
         await asyncio.sleep(0.1)
         assert not decision.done()
         await _put(engine_loop, request)
@@ -651,7 +666,7 @@ class _RejectingEngine(_FakeEngine):
     max_prompt_len = 2
 
     def admit(self, request: EngineRequest) -> None:
-        if len(request.prompt_token_ids) > self.max_prompt_len:
+        if len(request.prompt.token_ids) > self.max_prompt_len:
             raise ValueError(f"prompt of {request.request_id} is too long")
         super().admit(request)
 
@@ -804,6 +819,44 @@ def test_close_releases_the_engine() -> None:
         _stop_engine_thread(engine_thread)
 
 
+@pytest.mark.parametrize("burst_size", [1, 16])
+def test_background_cache_work_progresses_after_last_output(
+    engine_thread, burst_size
+) -> None:
+    drained = threading.Event()
+
+    class SavingEngine(_FakeEngine):
+        remaining_steps = 0
+
+        def has_unfinished_requests(self):
+            return super().has_unfinished_requests() or self.remaining_steps > 0
+
+        def step(self):
+            if self.running:
+                # More than one step burst: exercise both the inner step gate
+                # and the rank-0 decision not to sleep on the empty queue.
+                self.remaining_steps = 20
+            else:
+                self.remaining_steps -= 1
+            outputs = super().step()
+            if self.remaining_steps == 0:
+                drained.set()
+            return outputs
+
+    async def run():
+        engine = SavingEngine()
+        loop = engine_thread(engine)
+        loop._max_engine_steps_between_decisions = burst_size
+        loop.start()
+        result = await asyncio.wait_for(_generate(loop, "r0"), _TIMEOUT_S)
+        assert result.request_id == "r0"
+        assert await asyncio.to_thread(drained.wait, _TIMEOUT_S)
+        assert engine.remaining_steps == 0
+        await asyncio.wait_for(loop.close(), _TIMEOUT_S)
+
+    asyncio.run(run())
+
+
 def test_actor_loop_takes_calls_while_the_engine_steps(engine_thread) -> None:
     gate = _StepGate()
     engine = _FakeEngine(gate)
@@ -865,7 +918,7 @@ def test_load_runs_on_the_engine_thread(engine_thread, monkeypatch) -> None:
     asyncio.run(run())
 
 
-def test_generate_endpoint_queues_a_request_with_the_default_sampling(
+def test_generate_endpoint_queues_the_request_with_its_sampling(
     engine_thread,
 ) -> None:
     engine = _FakeEngine()
@@ -874,33 +927,29 @@ def test_generate_endpoint_queues_a_request_with_the_default_sampling(
         admitted.append(request),
         _FakeEngine.admit(engine, request),
     )
-    sampling = SamplingConfig(temperature=0.0, stop_token_ids=[9])
+    sampling = RequestSampling(
+        temperature=0.0, stop_token_ids=[9], num_topk_logprobs=0, seed=None
+    )
 
     async def run() -> None:
         # The generator's endpoints around the engine loop, without building vLLM.
         generator = object.__new__(Generator)
-        generator.config = SimpleNamespace(sampling=sampling)
         generator._engine_loop = engine_thread(engine)
         await generator.start_engine_loop()
         waiting = asyncio.create_task(generator.wait_engine_loop())
-        with pytest.raises(AssertionError, match="stop_token_ids must be set"):
-            await generator.generate(
-                [1, 2],
-                request_id="r0",
-                group_id=4,
-                routing_session_id="s0",
-                sampling_config=SamplingConfig(),
-            )
-
         completion = await asyncio.wait_for(
             generator.generate(
-                [1, 2, 3], request_id="r1", group_id=4, routing_session_id="s1"
+                Prompt(token_ids=[1, 2, 3]),
+                request_id="r1",
+                group_id=4,
+                routing_session_id="s1",
+                sampling_config=sampling,
             ),
             _TIMEOUT_S,
         )
         assert completion.request_id == "r1"
         [request] = admitted
-        assert request.prompt_token_ids == [1, 2, 3]
+        assert request.prompt.token_ids == [1, 2, 3]
         assert request.sampling is sampling
         assert (request.group_id, request.routing_session_id) == (4, "s1")
 
@@ -930,6 +979,7 @@ def test_prefetch_reads_torchstore_on_the_actor_loop_while_the_engine_steps(
         generator = object.__new__(Generator)
         generator.config = SimpleNamespace(model_state_dict_load_mode="cpu_prefetch")
         generator._prefetched_model_state_dict = {}
+        generator._model_state_dict_transport = None
         generator._engine_loop = engine_thread(
             engine,
             fetch_model_state_dict=generator._copy_prefetched_model_state_dict,
