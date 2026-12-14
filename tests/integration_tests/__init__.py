@@ -33,10 +33,14 @@ class IntegrationTestDefinition:
     test_name: str = "default"
     ngpu: int = 4
     disabled: bool = False
-    skip_rocm_test: bool = False
     timeout: int | None = None
     golden_numerics_path: str | None = None
-    """Run through loss_compare.py using this mode-specific golden path."""
+    """Run through loss_compare.py using this mode-specific golden path.
+
+    The config must set ``model.local_compile.regions = []``: Inductor codegen
+    changes in PyTorch would otherwise move the golden. run_tests.py rejects a
+    golden test whose config enables any region.
+    """
     loss_compare_seed_config: Callable[[], Trainer.Config] | None = None
     """Model-equivalent config for loss_compare.py's single-GPU seed run.
 

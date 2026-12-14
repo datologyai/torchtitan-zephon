@@ -10,7 +10,7 @@ import hashlib
 from dataclasses import dataclass
 from typing import Any
 
-from renderers import create_renderer, Renderer
+from renderers import create_renderer, Message, Renderer
 from renderers.configs import RendererConfig as PrimeRendererConfig
 
 from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
@@ -79,13 +79,13 @@ class RenderersConfigAdapter(RendererConfig):
     renderers_config: PrimeRendererConfig
     """The library's typed config for the model, e.g. `Qwen3RendererConfig(enable_thinking=False)`.
     Renderers and their options:
-    https://github.com/PrimeIntellect-ai/renderers/blob/renderers-v0.1.12/docs/renderer-config.md"""
+    https://github.com/PrimeIntellect-ai/renderers/blob/renderers-v0.3.0/docs/renderer-config.md"""
 
     def to_dict(self) -> dict[str, Any]:
         return {"renderers_config": self.renderers_config.model_dump(mode="json")}
 
     def get_renderers_config(self) -> PrimeRendererConfig:
-        """Return the `renderers` config that Verifiers workers rebuild the renderer from."""
+        """Return the `renderers` config. Verifiers' train client builds the same renderer from it."""
         return self.renderers_config
 
     def build(
@@ -139,12 +139,33 @@ def from_renderers(config: PrimeRendererConfig) -> RendererConfig:
     return RenderersConfigAdapter(renderers_config=config)
 
 
+TEXT_CONTENT_TYPES = frozenset({"text", "input_text", "output_text", "thinking"})
+
+
+def require_content_types(
+    messages: list[Message], allowed_types: frozenset[str]
+) -> None:
+    """Raise if a message has a content part whose type is not in ``allowed_types``.
+
+    Renderers may render a media part as a placeholder token with no data behind
+    it, or skip an unknown part. A part with no type key counts as text.
+    """
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            kind = part.get("type", "text")
+            if kind not in allowed_types:
+                raise ValueError(f"Unsupported {kind!r} content part.")
+
+
 class RendererTokenizerWrapper:
     """Adapt TorchTitan's loaded tokenizer to `renderers.OffsetTokenizer`.
 
     Protocol and bring-your-own-tokenizer guide:
-    https://github.com/PrimeIntellect-ai/renderers/blob/renderers-v0.1.12/renderers/base.py#L680-L711
-    https://github.com/PrimeIntellect-ai/renderers/blob/renderers-v0.1.12/README.md#install
+    https://github.com/PrimeIntellect-ai/renderers/blob/renderers-v0.3.0/renderers/base.py#L680-L711
+    https://github.com/PrimeIntellect-ai/renderers/blob/renderers-v0.3.0/README.md#install
 
     `renderers` needs Hugging Face-style special-token attributes, raw encoding
     without automatic BOS/EOS, token-to-id lookup, and character offsets. The

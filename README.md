@@ -48,6 +48,7 @@ pipeline, context, and expert parallelism without rewriting the model.
 
 ## Latest news
 
+- **[2026/10]** [Zephon](https://github.com/datologyai/zephon), a data loader by [DatologyAI](https://www.datologyai.com/), released its [TorchTitan integration](https://github.com/datologyai/torchtitan-zephon). Zephon keeps the same training batches in the same order even when your GPU count changes (elastic determinism). Check out the [blog post on pytorch.org](https://pytorch.org/blog/bringing-elastically-deterministic-data-loading-to-torchtitan-with-zephon/).
 - **[2026/08]** [TitanRL](torchtitan/rl) is a hackable RL stack for scaling and debugging. It reuses TorchTitan model definitions and kernels across training and vLLM generation and supports batch-invariant mode.
 - **[2025/11]** AMD released an [optimized fork](https://github.com/AMD-AGI/torchtitan-amd/tree/main) of `torchtitan` for AMD GPUs.
 - **[2025/10]** We released `torchtitan` [v0.2.0](https://github.com/pytorch/torchtitan/releases).
@@ -115,6 +116,7 @@ and [`torchtitan_recipes`](torchtitan_recipes/README.md) for the verified recipe
 | [Llama 3](torchtitan/models/llama3) | 1B – 405B | Text | `llama3_8b`, `llama3_70b` | ✅ |
 | [Qwen3](torchtitan/models/qwen3) | 0.6B – 32B dense; 30B-A3B, 235B-A22B MoE | Text | `qwen3_14b` | ✅ |
 | [Qwen3.5](torchtitan/models/qwen3_5) / [3.6](torchtitan/models/qwen3_6) / [3.8](torchtitan/models/qwen3_8) | 0.8B – 397B-A17B; 2.4T-A95B (3.8) | Text, vision | | ✅ text |
+| [Qwen4](torchtitan/models/qwen4) / [Qwen3.8-Flash-Next](torchtitan/models/qwen3_8_flash_next) | 35B-A3B; 125B-A6B (Flash-Next) | Text, vision | `qwen4_35b_a3b`, `qwen38_flash_next_125b_dist_moe` | ✅ text |
 | [DeepSeek V3](torchtitan/models/deepseek_v3) | 16B, 236B, 671B | Text | `deepseek_v3_671b` (+ Dist-MoE, NVFP4) | |
 | [DeepSeek V4](torchtitan/models/deepseek_v4) | Flash, Pro | Text | | Soon |
 | [gpt-oss](torchtitan/models/gpt_oss) | 20B, 120B | Text | | ✅ |
@@ -143,7 +145,8 @@ the [model guide](torchtitan/models/README.md).
 - [Dist-MoE](torchtitan/models/common/dist_moe/README.md): fused dispatch, expert compute, and combine on Blackwell
 
 **Memory and performance**
-- [Activation checkpointing](torchtitan/distributed/REMAT.md): full, selective, and regional
+- [Activation checkpointing](torchtitan/distributed/ACTIVATION_REMAT.md): full, selective, and regional
+- [Activation offloading](torchtitan/distributed/ACTIVATION_STORE.md) to CPU of the activations remat (activation checkpointing) retains
 - Regional `torch.compile` and CUDA graphs
 - [MXFP8](torchtitan/quantization/mxfp8/README.md) and [NVFP4](torchtitan/quantization/nvfp4/README.md) training
 - FlashAttention 3/4, FlexAttention, and varlen attention
@@ -239,8 +242,8 @@ validated against; see [RELEASE.md](RELEASE.md).
   ```bash
   USE_CPP=0 pip install --pre -r .github/requirements-torchao.txt --index-url https://download.pytorch.org/whl/nightly/cu132
   ```
-- **RL:** `scripts/install_rl_env.sh` installs the vLLM, Monarch, and TorchStore
-  nightlies and the FlashAttention build for your GPU. See the
+- **RL:** `scripts/install_rl_env.sh` installs the PyTorch nightly, a vLLM
+  release, Monarch, TorchStore and the FlashAttention build for your GPU. See the
   [RL quick start](torchtitan/rl/README.md#quick-start).
 - **Extras** for vision, FLUX, RL, and development are also available as
   `pip install -e ".[vlm,flux,rl,dev]"`.

@@ -4,6 +4,7 @@ on:
   push:
     branches: [ main ]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 concurrency:
@@ -18,6 +19,7 @@ jobs:
   # hook except pyrefly runs in pre-commit's own envs, so only typecheck needs
   # the full dependency install.
   lint:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -72,6 +74,7 @@ jobs:
   # it needs the full install (CPU torch nightly: the CUDA wheels exhaust disk
   # on standard runners). PRs that touch no Python skip it.
   typecheck:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -101,6 +104,7 @@ jobs:
         run: pre-commit run pyrefly-check --all-files
 
   zephon-unit-test:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

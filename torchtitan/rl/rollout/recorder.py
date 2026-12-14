@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import logging
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field, is_dataclass
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -81,6 +81,10 @@ class KeepExtremeRewardsFilter(Configurable):
             top = ranked[len(ranked) - k :]
             kept = ranked if len(ranked) <= 2 * k else ranked[:k] + top
             picked.extend(kept)
+
+            # TODO: save DROPPED rollouts so their drop reasons in `Rollout.logs` are inspectable
+            #   (skipped today because they have no reward and aren't errors). Blocked: needs a
+            #   broader config flag name than `keep_errors`.
             if self._keep_errors:
                 kept_ids = {id(rollout) for rollout in kept}
                 picked.extend(
@@ -117,7 +121,9 @@ class RolloutSampleRecorder(Configurable):
         """Also record each turn's `prompt_prefix_len`, `prompt_delta_token_ids` and `completion_token_ids`;
         `RolloutTurn` shows how to rebuild the full prompt."""
         log_logprobs: bool = False
-        """Also record the raw per-token completion logprob arrays per turn."""
+        """Also record the raw per-token completion logprob arrays per turn, plus the
+        generator's top-k when `RequestSampling.num_topk_logprobs` > 0. The top-k adds 2 * k
+        numbers per completion token next to its one logprob (65x the logprob dump at k = 32)."""
 
     def __init__(self, config: Config, *, dump_dir: str) -> None:
         self._filter = config.filter.build()
@@ -189,6 +195,23 @@ class RolloutSampleRecorder(Configurable):
             "completion_message": turn.completion_message,
             "env_messages": turn.env_messages,
             "env_rewards": turn.env_rewards,
+            # Without the file bytes, which JSON can't hold; each with its placeholder range.
+            "prompt_delta_images": [
+                {
+                    **{
+                        image_field.name: getattr(image, image_field.name)
+                        for image_field in fields(image)
+                        if image_field.name != "data"
+                    },
+                    "offset": placeholder.offset,
+                    "length": placeholder.length,
+                }
+                for image, placeholder in zip(
+                    turn.prompt_delta_images,
+                    turn.prompt_delta_image_placeholders,
+                    strict=True,
+                )
+            ],
         }
         if self._log_tensors:
             encoded["prompt_prefix_len"] = turn.prompt_prefix_len
@@ -196,4 +219,13 @@ class RolloutSampleRecorder(Configurable):
             encoded["completion_token_ids"] = turn.completion_token_ids.tolist()
         if self._log_logprobs:
             encoded["completion_logprobs"] = turn.completion_logprobs.tolist()
+            # Null at k=0, so every dump keeps one schema.
+            topk_token_ids = turn.completion_topk_token_ids
+            topk_logprobs = turn.completion_topk_logprobs
+            encoded["completion_topk_token_ids"] = (
+                None if topk_token_ids is None else topk_token_ids.tolist()
+            )
+            encoded["completion_topk_logprobs"] = (
+                None if topk_logprobs is None else topk_logprobs.tolist()
+            )
         return encoded

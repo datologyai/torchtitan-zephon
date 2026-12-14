@@ -31,7 +31,7 @@ from torchtitan.components.data.loader import BaseDataLoader
 from torchtitan.components.data.types import TokenizedTrainingMicrobatch
 from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.components.tokenizer import BaseTokenizer
-from torchtitan.models.deepseek_v3.mtp import get_mtp_token_counts
+from torchtitan.models.common.mtp import get_mtp_token_counts
 
 TOKENS_FIELD = "input_ids"
 _SOURCE_FIELDS = frozenset({"name", "path", "fmt", "weight"})
@@ -581,8 +581,6 @@ class ZephonDataLoader(BaseDataLoader):
                     padding_mask=padding_mask,
                     num_mtp_layers=self._num_mtp_layers,
                 )
-                if self._num_mtp_layers == 0:
-                    loss_token_counts = loss_token_counts[0]
                 yield TokenizedTrainingMicrobatch(
                     input=microbatch["input"],
                     labels=labels,
