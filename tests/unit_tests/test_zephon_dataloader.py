@@ -7,7 +7,6 @@
 import importlib
 import json
 import multiprocessing
-import pickle
 import subprocess
 import sys
 from dataclasses import fields
@@ -949,18 +948,21 @@ def test_zephon_checkpoint_rejects_missing_corrupt_and_incompatible_state() -> N
     loader = object.__new__(ZephonDataLoader)
     loader._pipeline = mock.Mock()
 
+    loader._pipeline.checkpoint.return_value = b"zephon-bytes"
+    assert loader.state_dict() == {"zephon": b"zephon-bytes"}
+    loader._pipeline.checkpoint.assert_called_once_with(as_bytes=True)
+
     with pytest.raises(ValueError, match="empty during resume"):
         loader.load_state_dict({})
     with pytest.raises(ValueError, match="missing 'zephon'"):
         loader.load_state_dict({"other": b"value"})
     with pytest.raises(ValueError, match="Expected.*bytes"):
         loader.load_state_dict({"zephon": "not-bytes"})
-    with pytest.raises(ValueError, match="corrupt pickle"):
-        loader.load_state_dict({"zephon": b"not-a-pickle"})
 
     loader._pipeline.restore.side_effect = RuntimeError("bad Zephon state")
     with pytest.raises(ValueError, match="malformed or incompatible"):
-        loader.load_state_dict({"zephon": pickle.dumps({"wrong": "shape"})})
+        loader.load_state_dict({"zephon": b"not-a-zephon-checkpoint"})
+    loader._pipeline.restore.assert_called_once_with(b"not-a-zephon-checkpoint")
 
 
 @pytest.mark.parametrize("stop", ["close", "consumer_stops"])

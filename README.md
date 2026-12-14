@@ -24,7 +24,7 @@
 > training and validation dataloader that config recipes can select, leaving
 > the model and training stack intact. See the
 > [TorchTitan example](examples/zephon/README.md) and the
-> [Zephon User Guide](https://datologyai.github.io/zephon/). Install Zephon
+> [Zephon User Guide](https://docs.zephon.io/). Install Zephon
 > from PyPI with `uv pip install -r requirements-zephon.txt`.
 
 `torchtitan` is a clean-room, PyTorch-native implementation of large-scale

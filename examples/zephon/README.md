@@ -6,7 +6,7 @@ optimization, distributed training, and checkpoint coordination remain in
 TorchTitan. Zephon is opt-in; the stock TorchTitan path is unchanged.
 
 For Zephon concepts and API details, use the
-[Zephon User Guide](https://datologyai.github.io/zephon/). This page covers
+[Zephon User Guide](https://docs.zephon.io/). This page covers
 only the TorchTitan adapter and its runnable examples.
 
 ## Install

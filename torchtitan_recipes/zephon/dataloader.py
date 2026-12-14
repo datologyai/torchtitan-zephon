@@ -18,7 +18,6 @@ integration package, not in this illustrative example.
 from __future__ import annotations
 
 import math
-import pickle
 import tomllib
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -608,7 +607,7 @@ class ZephonDataLoader(BaseDataLoader):
 
     def state_dict(self) -> dict[str, bytes]:
         """Store the complete Zephon checkpoint as one DCP-safe opaque value."""
-        return {"zephon": pickle.dumps(self._pipeline.checkpoint())}
+        return {"zephon": self._pipeline.checkpoint(as_bytes=True)}
 
     def load_state_dict(self, state_dict: Mapping[str, Any]) -> None:
         if not state_dict:
@@ -624,13 +623,7 @@ class ZephonDataLoader(BaseDataLoader):
                 "Expected Zephon checkpoint state to be bytes"
             )
         try:
-            zephon_state = pickle.loads(checkpoint)
-        except (pickle.UnpicklingError, EOFError, AttributeError, ImportError) as exc:
-            raise ValueError(
-                "Zephon dataloader checkpoint contains corrupt pickle"
-            ) from exc
-        try:
-            self._pipeline.restore(zephon_state)
+            self._pipeline.restore(checkpoint)
         except Exception as exc:
             raise ValueError(
                 "Zephon dataloader checkpoint is malformed or incompatible"
