@@ -1,4 +1,5 @@
-zephon[hf,cloud]>=0.2.0,<0.3
+zephon[hf,cloud]>=0.3.0,<0.4
 transformers>=4.44.0
-# Transformers 5.15 accepts <=0.23.0, while TorchTitan otherwise permits newer.
+# TorchTitan's HuggingFaceTokenizer requires tokenizers 0.x (token_to_id);
+# transformers 5.x accepts <=0.23.0 while TorchTitan otherwise permits newer.
 tokenizers>=0.22.0,<=0.23.0
